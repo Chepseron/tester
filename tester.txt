@@ -1,0 +1,235 @@
+# pip install transformers librosa torch watchdog
+import os
+import time
+import json
+from datetime import datetime
+from watchdog.observers import Observer
+from watchdog.events import FileSystemEventHandler
+from transformers import Wav2Vec2ForCTC, Wav2Vec2Processor
+import librosa
+import torch
+import logging
+
+# Configuration
+MODEL_PATH = r"C:\Users\VIVIAN\hos-lab-pharm\whisper_training3"
+AUDIO_WATCH_PATH = r"C:\Users\VIVIAN\hos-lab-pharm\hos_lab_pharm_backend\media\audio_recordings\patient_2"
+OUTPUT_FILE = "transcriptions_log.json"
+
+# Set up logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('audio_transcription_service.log'),
+        logging.StreamHandler()
+    ]
+)
+
+class AudioTranscriptionHandler(FileSystemEventHandler):
+    def __init__(self, processor, model):
+        self.processor = processor
+        self.model = model
+        self.processed_files = set()
+        self.load_processed_files()
+        
+    def load_processed_files(self):
+        """Load already processed files to avoid re-processing"""
+        if os.path.exists(OUTPUT_FILE):
+            try:
+                with open(OUTPUT_FILE, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    self.processed_files = set(item['file_path'] for item in data)
+                logging.info(f"Loaded {len(self.processed_files)} previously processed files")
+            except Exception as e:
+                logging.warning(f"Could not load previous transcriptions: {e}")
+    
+    def save_transcription(self, file_path, transcription, confidence=None):
+        """Save transcription to JSON file"""
+        transcription_data = {
+            'file_path': file_path,
+            'transcription': transcription,
+            'timestamp': datetime.now().isoformat(),
+            'confidence': confidence
+        }
+        
+        # Load existing data or create new list
+        existing_data = []
+        if os.path.exists(OUTPUT_FILE):
+            try:
+                with open(OUTPUT_FILE, 'r', encoding='utf-8') as f:
+                    existing_data = json.load(f)
+            except:
+                existing_data = []
+        
+        # Add new transcription
+        existing_data.append(transcription_data)
+        
+        # Save back to file
+        with open(OUTPUT_FILE, 'w', encoding='utf-8') as f:
+            json.dump(existing_data, f, indent=2, ensure_ascii=False)
+        
+        logging.info(f"Transcription saved for {os.path.basename(file_path)}")
+    
+    def transcribe_audio(self, audio_path):
+        """Transcribe audio using the trained model"""
+        try:
+            # Load and preprocess audio
+            speech_array, sampling_rate = librosa.load(audio_path, sr=16000)
+            
+            # Process audio
+            input_values = self.processor(
+                speech_array, 
+                sampling_rate=16000, 
+                return_tensors="pt", 
+                padding="longest"
+            ).input_values
+            
+            # Get predictions
+            with torch.no_grad():
+                logits = self.model(input_values).logits
+            
+            # Decode predictions
+            predicted_ids = torch.argmax(logits, dim=-1)
+            transcription = self.processor.batch_decode(predicted_ids)
+            
+            # Calculate confidence (optional)
+            probabilities = torch.nn.functional.softmax(logits, dim=-1)
+            confidence = torch.max(probabilities, dim=-1).values.mean().item()
+            
+            return transcription[0], confidence
+            
+        except Exception as e:
+            logging.error(f"Error transcribing {audio_path}: {e}")
+            return None, None
+    
+    def on_created(self, event):
+        """Handle new file creation"""
+        if not event.is_directory and event.src_path.lower().endswith('.wav'):
+            self.process_file(event.src_path)
+    
+    def on_moved(self, event):
+        """Handle file moves"""
+        if not event.is_directory and event.dest_path.lower().endswith('.wav'):
+            self.process_file(event.dest_path)
+    
+    def process_file(self, file_path):
+        """Process a single audio file"""
+        # Wait a moment for file to be completely written
+        time.sleep(2)
+        
+        # Check if file is still being written to
+        file_size = -1
+        while True:
+            try:
+                current_size = os.path.getsize(file_path)
+                if current_size == file_size:
+                    break  # File size stabilized
+                file_size = current_size
+                time.sleep(1)
+            except OSError:
+                time.sleep(1)
+        
+        # Skip if already processed
+        if file_path in self.processed_files:
+            logging.info(f"Skipping already processed file: {os.path.basename(file_path)}")
+            return
+        
+        logging.info(f"Processing new audio file: {os.path.basename(file_path)}")
+        
+        try:
+            # Transcribe audio
+            transcription, confidence = self.transcribe_audio(file_path)
+            
+            if transcription:
+                # Save results
+                self.save_transcription(file_path, transcription, confidence)
+                self.processed_files.add(file_path)
+                
+                # Print to console
+                print(f"\n🎯 NEW TRANSCRIPTION:")
+                print(f"📁 File: {os.path.basename(file_path)}")
+                print(f"📝 Text: {transcription}")
+                if confidence:
+                    print(f"🎯 Confidence: {confidence:.4f}")
+                print(f"⏰ Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+                print("-" * 50)
+                
+            else:
+                logging.error(f"Failed to transcribe {file_path}")
+                
+        except Exception as e:
+            logging.error(f"Error processing {file_path}: {e}")
+
+def load_model():
+    """Load the ASR model and processor"""
+    logging.info("Loading model...")
+    try:
+        processor = Wav2Vec2Processor.from_pretrained(MODEL_PATH)
+        model = Wav2Vec2ForCTC.from_pretrained(MODEL_PATH)
+        logging.info("✅ Model loaded successfully!")
+        return processor, model
+    except Exception as e:
+        logging.error(f"❌ Failed to load model: {e}")
+        raise
+
+def start_monitoring():
+    """Start the file monitoring service"""
+    # Load model
+    processor, model = load_model()
+    
+    # Create event handler
+    event_handler = AudioTranscriptionHandler(processor, model)
+    
+    # Create observer
+    observer = Observer()
+    observer.schedule(event_handler, AUDIO_WATCH_PATH, recursive=True)
+    
+    # Start monitoring
+    observer.start()
+    logging.info(f"🔍 Started monitoring: {AUDIO_WATCH_PATH}")
+    logging.info(f"📝 Output file: {OUTPUT_FILE}")
+    logging.info("🎯 Service is running. Press Ctrl+C to stop.")
+    
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        logging.info("🛑 Stopping monitoring service...")
+        observer.stop()
+    
+    observer.join()
+
+def transcribe_existing_files():
+    """Transcribe all existing WAV files in the directory"""
+    processor, model = load_model()
+    handler = AudioTranscriptionHandler(processor, model)
+    
+    logging.info("Transcribing existing files...")
+    
+    for filename in os.listdir(AUDIO_WATCH_PATH):
+        if filename.lower().endswith('.wav'):
+            file_path = os.path.join(AUDIO_WATCH_PATH, filename)
+            if file_path not in handler.processed_files:
+                logging.info(f"Processing existing file: {filename}")
+                handler.process_file(file_path)
+            else:
+                logging.info(f"Skipping already processed: {filename}")
+
+if __name__ == "__main__":
+    print("🎧 Kenyan Speech Transcription Service")
+    print("=" * 50)
+    print(f"Model: {MODEL_PATH}")
+    print(f"Watch Path: {AUDIO_WATCH_PATH}")
+    print(f"Output: {OUTPUT_FILE}")
+    print("=" * 50)
+    
+    # Create output directory if it doesn't exist
+    os.makedirs(os.path.dirname(AUDIO_WATCH_PATH), exist_ok=True)
+    
+    # Option to transcribe existing files first
+    response = input("Transcribe existing files? (y/n): ").lower().strip()
+    if response == 'y':
+        transcribe_existing_files()
+    
+    # Start monitoring
+    start_monitoring()
